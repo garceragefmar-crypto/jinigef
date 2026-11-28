@@ -28,7 +28,7 @@ function loadGoogleIdentity(){
     script.onerror=()=>reject(new Error('Could not load Google sign-in.'));
     document.head.append(script)}).catch(error=>{driveIdentityPromise=null;throw error});
   return driveIdentityPromise}
-function requestDriveAccessToken(onToken,onError){
+function requestDriveAccessToken(onToken,onError,prompt,saveForDriveLinks){
   if(!hasGoogleClientId()){
     onError(new Error('Set your Google OAuth Web client ID in drive-config.js first.'));return}
   if(!window.google||!window.google.accounts||!window.google.accounts.oauth2){
@@ -39,12 +39,12 @@ function requestDriveAccessToken(onToken,onError){
       callback:response=>{
         if(response.error){onError(new Error(response.error_description||response.error));return}
         if(!response.access_token){onError(new Error('Google did not return an access token.'));return}
-        driveAccessToken=response.access_token;
-        driveAccessTokenExpiresAt=Date.now()+(Number(response.expires_in)||3600)*1000;
-        onToken()
+        const expiresAt=Date.now()+(Number(response.expires_in)||3600)*1000;
+        if(saveForDriveLinks!==false){driveAccessToken=response.access_token;driveAccessTokenExpiresAt=expiresAt}
+        onToken(response.access_token,expiresAt)
       },
       error_callback:error=>onError(new Error(error.message||'Google sign-in was not completed.'))});
-    client.requestAccessToken({prompt:'consent'})
+    client.requestAccessToken({prompt:prompt||'consent'})
   }catch(error){onError(error)}
 }
 async function listDriveFolder(folderId,token,onProgress){
@@ -67,6 +67,20 @@ async function listDriveFolder(folderId,token,onProgress){
   }while(pageToken);
   return files
 }
+async function getGoogleDriveStorageUsage(token){
+  const response=await fetch('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress),storageQuota(limit,usage,usageInDrive,usageInDriveTrash)',{
+    headers:{authorization:'Bearer '+token}});
+  let result;
+  try{result=await response.json()}catch{throw new Error('Google Drive returned an unreadable storage response.')}
+  if(!response.ok)throw new Error(result.error&&result.error.message||'Google Drive could not read storage usage.');
+  const quota=result.storageQuota;
+  if(!quota)throw new Error('Google Drive did not return storage quota information.');
+  const inDrive=Number(quota.usageInDrive),inTrash=Number(quota.usageInDriveTrash||0);
+  const bytes=Number.isFinite(inDrive)?inDrive+inTrash:Number(quota.usage);
+  if(!Number.isFinite(bytes))throw new Error('Google Drive returned invalid storage usage.');
+  const limit=quota.limit==null?null:Number(quota.limit);
+  if(limit!==null&&!Number.isFinite(limit))throw new Error('Google Drive returned an invalid storage limit.');
+  return{bytes,limit,email:result.user&&result.user.emailAddress||''}}
 async function existingDriveIds(ids){
   const found=new Set();
   for(let i=0;i<ids.length;i+=100){
@@ -82,12 +96,58 @@ let items=[],trash=[];
 let nextId=100,view='timeline',album=null,query='',user=null,userKey=null,who='all',lbList=[],lbIdx=0;
 let backgroundTrack=null,musicError='',musicNotice='',musicCoverNotice='';
 let selectionMode=false,selectedItems=new Set();
+let profilePhotos={gef:null,jini:null};
+let supabaseUsagePromise=null;
+let supabaseUsage={status:'idle',bytes:0,files:0,error:''};
+const googleUsage={
+  gef:{status:'idle',bytes:0,limit:null,error:'',email:''},
+  jini:{status:'idle',bytes:0,limit:null,error:'',email:''}};
+const googleUsageCredentials={gef:null,jini:null};
+const googleUsagePromises={gef:null,jini:null};
+const googleUsageRequests={gef:0,jini:0};
 
 /* login */
 let pick=null;
 document.querySelectorAll('.av').forEach(b=>b.onclick=()=>{pick=b.dataset.u;document.querySelectorAll('.av').forEach(x=>x.setAttribute('aria-pressed',x===b));$('#pw').focus()});
 $('#eye').onclick=()=>{const p=$('#pw'),s=p.type==='password';p.type=s?'text':'password';$('#eye').textContent=s?'Hide':'Show'};
-function enter(k){pick=k;user=USERS[k];userKey=k;$('#login').classList.add('hide');$('#app').classList.remove('hide');$('#mei').textContent=user.n[0];$('#mei').style.background=user.c;$('#men').textContent=user.n;render();refreshSharedMusic(true).catch(showMusicError);toast('Welcome back, '+user.n)}
+function updateProfileIcons(){
+  ['gef','jini'].forEach(key=>{
+    const image=$('#profile'+(key==='gef'?'Gef':'Jini')+'Photo');
+    const button=$('#profile'+(key==='gef'?'Gef':'Jini')+'Button');
+    const initial=button.querySelector('.profile-initial'),photo=profilePhotos[key];
+    if(photo){
+      image.src=photo.url;image.classList.remove('hide');initial.classList.add('hide');
+      image.onerror=()=>{image.classList.add('hide');initial.classList.remove('hide')}
+    }else{
+      image.removeAttribute('src');image.classList.add('hide');initial.classList.remove('hide')
+    }
+    button.setAttribute('aria-label',(photo?'Change ':'Upload ')+USERS[key].n+"'s profile picture")
+  })}
+function profilePhotoLoadError(error){
+  const message=/profile_photos|schema cache|relation .* does not exist/i.test(error.message)
+    ?'Profile photos need the latest database setup. Run supabase/setup.sql in Supabase SQL Editor.'
+    :'Could not load profile photos: '+error.message;
+  toast(message)}
+async function refreshProfilePhotos(){
+  profilePhotos=await loadProfilePhotos();updateProfileIcons()}
+['gef','jini'].forEach(key=>{
+  const title=key==='gef'?'Gef':'Jini',button=$('#profile'+title+'Button'),input=$('#profile'+title+'File');
+  button.onclick=()=>{
+    if(userKey!==key){toast('Sign in as '+title+' to upload '+title+"'s profile picture.");return}
+    input.click()
+  };
+  input.onchange=async()=>{
+    const file=input.files&&input.files[0];if(!file)return;
+    button.disabled=true;
+    try{
+      const saved=await saveProfilePhoto(key,file,profilePhotos[key]&&profilePhotos[key].path);
+      profilePhotos[key]={path:saved.path,url:saved.url};updateProfileIcons();
+      toast(saved.cleanupError?'Profile picture updated, but the previous image could not be removed: '+saved.cleanupError:title+"'s profile picture updated.")
+    }catch(error){toast('Could not update '+title+"'s profile picture: "+error.message)}
+    finally{button.disabled=false;input.value=''}
+  }
+});
+function enter(k){pick=k;user=USERS[k];userKey=k;$('#login').classList.add('hide');$('#app').classList.remove('hide');$('#mei').textContent=user.n[0];$('#mei').style.background=user.c;$('#men').textContent=user.n;updateProfileIcons();refreshProfilePhotos().catch(profilePhotoLoadError);render();refreshSharedMusic(true).catch(showMusicError);toast('Welcome back, '+user.n)}
 function bad(msg){$('#err').textContent=msg;const c=$('#lform');c.classList.remove('shake');void c.offsetWidth;c.classList.add('shake')}
 $('#lform').onsubmit=async e=>{e.preventDefault();
   if(!sb)return bad('Add your Supabase URL and key in config.js first.');
@@ -97,7 +157,7 @@ $('#lform').onsubmit=async e=>{e.preventDefault();
     await loadItems();$('#err').textContent='';enter(pick)}
   catch(x){bad('Could not load your gallery: '+x.message+' (did you run setup.sql?)')}
   finally{btn.disabled=false}};
-$('#me').onclick=()=>{if(sb)sb.auth.signOut();driveAccessToken='';driveAccessTokenExpiresAt=0;const audio=$('#musicPlayer');audio.pause();audio.removeAttribute('src');audio.load();backgroundTrack=null;$('#musicBar').classList.add('hide');$('#app').classList.add('hide');$('#login').classList.remove('hide');$('#pw').value='';$('#err').textContent=''};
+$('#me').onclick=()=>{if(sb)sb.auth.signOut();driveAccessToken='';driveAccessTokenExpiresAt=0;['gef','jini'].forEach(key=>{googleUsageRequests[key]++;googleUsagePromises[key]=null;googleUsageCredentials[key]=null;googleUsage[key]={status:'idle',bytes:0,limit:null,error:'',email:''}});const audio=$('#musicPlayer');audio.pause();audio.removeAttribute('src');audio.load();backgroundTrack=null;$('#musicBar').classList.add('hide');$('#app').classList.add('hide');$('#login').classList.remove('hide');$('#pw').value='';$('#err').textContent=''};
 $('#theme').onclick=()=>{const r=document.documentElement,dark=r.dataset.theme?r.dataset.theme==='dark':matchMedia('(prefers-color-scheme:dark)').matches;r.dataset.theme=dark?'light':'dark';ST.theme=r.dataset.theme;saveState()};
 
 function showMusicError(error){
@@ -311,7 +371,7 @@ async function restoreItems(list){
 /* views */
 function render(){
   const tabs=[['timeline','Timeline'],['calendar','Calendar'],['albums','Albums'],['favs','Favorites'],['trash','Deleted'],['settings','Storage']];
-  [$('#tabs'),$('#btabs')].forEach(c=>{c.replaceChildren();tabs.forEach(([k,l])=>{const b=el('button','',l);if(view===k||(k==='albums'&&album))b.setAttribute('aria-current','page');b.onclick=()=>{view=k;album=null;selectionMode=false;selectedItems.clear();render()};c.append(b)})});
+  [$('#tabs'),$('#btabs')].forEach(c=>{c.replaceChildren();tabs.forEach(([k,l])=>{const b=el('button','',l);if(view===k||(k==='albums'&&album))b.setAttribute('aria-current','page');b.onclick=()=>{if(k==='settings')supabaseUsage.status='idle';view=k;album=null;selectionMode=false;selectedItems.clear();render()};c.append(b)})});
   const m=$('#main');m.replaceChildren();if((view!=='albums'&&view!=='calendar'&&view!=='settings'&&view!=='trash')||album){const f=el('div','fl');[['all','Everyone'],['gef','Gef'],['jini','Jini']].forEach(([k,l])=>{const b=el('button','',k==='all'?l:'By '+l);b.setAttribute('aria-pressed',who===k);b.onclick=()=>{who=k;selectedItems.clear();render()};f.append(b)});m.append(f)}
   const sorted=[...items].sort((a,b)=>b.d.localeCompare(a.d)).filter(match);
   const hero=(t,p)=>{const h=el('div','hero');const d=el('div');d.append(el('h2','',t),el('p','',p));h.append(d);return h};
@@ -506,11 +566,128 @@ function trashView(){
   w.append(g);return w}
 /* storage & settings */
 function card(t,d){const c=el('div','sc');c.append(el('h3','',t),el('p','',d));return c}
+function formatUsageSize(bytes){
+  const amount=bytes>=1e9?bytes/1e9:bytes/1e6,unit=bytes>=1e9?' GB':' MB';
+  return amount.toFixed(2).replace(/\.?0+$/,'')+unit}
+function configuredSupabaseLimit(){
+  try{const value=Number(localStorage.getItem('gj_supabase_limit_gb'));return Number.isFinite(value)&&value>0?value*1e9:null}
+  catch{return null}}
+function storageGauge(title){
+  const root=el('section','storage-gauge'),heading=el('div','storage-gauge-heading');
+  const icon=el('span','storage-gauge-icon','☁'),label=el('strong','',title);
+  const status=el('span','storage-gauge-status'),track=el('div','storage-gauge-track'),fill=el('i');
+  const details=el('p','storage-gauge-details'),account=el('p','storage-gauge-account');
+  const action=el('button','storage-gauge-action');
+  track.setAttribute('role','progressbar');track.setAttribute('aria-label',title+' storage usage');
+  track.setAttribute('aria-valuemin','0');track.setAttribute('aria-valuemax','100');track.append(fill);
+  heading.append(icon,label,status);root.append(heading,track,details,account,action);
+  return{root,status,track,fill,details,account,action}}
+function updateStorageGauge(gauge,status,details,percent,account){
+  gauge.status.textContent=status;gauge.details.textContent=details;gauge.account.textContent=account||'';
+  gauge.account.classList.toggle('hide',!account);
+  gauge.track.classList.toggle('hide',percent===null);
+  if(percent!==null){
+    const shown=Math.min(100,percent);
+    gauge.track.setAttribute('aria-valuenow',String(Math.round(shown)));
+    gauge.track.setAttribute('aria-valuetext',Math.round(percent)+'% used');
+    gauge.fill.style.width=shown+'%';
+    gauge.root.classList.toggle('near-limit',percent>=85)
+  }else gauge.root.classList.remove('near-limit')}
+function refreshSupabaseUsage(update){
+  if(supabaseUsagePromise){update();return supabaseUsagePromise.then(update)}
+  supabaseUsage.status='loading';supabaseUsage.error='';update();
+  supabaseUsagePromise=getSupabaseStorageUsage().then(result=>{
+    supabaseUsage={status:'ready',bytes:result.bytes,files:result.files,error:''}
+  }).catch(error=>{
+    supabaseUsage={status:'error',bytes:0,files:0,error:error.message||'Could not read Supabase storage usage.'}
+  }).finally(()=>{supabaseUsagePromise=null;update()});
+  return supabaseUsagePromise}
+function refreshGoogleUsage(key,update){
+  if(googleUsagePromises[key]){update();return googleUsagePromises[key].then(update)}
+  const request=++googleUsageRequests[key],usage=googleUsage[key];
+  usage.status='loading';usage.error='';update();
+  googleUsagePromises[key]=new Promise((resolve,reject)=>{
+    const fetchUsage=token=>getGoogleDriveStorageUsage(token).then(resolve,reject);
+    const saved=googleUsageCredentials[key];
+    if(saved&&saved.expiresAt>Date.now())fetchUsage(saved.token);
+    else loadGoogleIdentity().then(()=>requestDriveAccessToken((token,expiresAt)=>{
+      googleUsageCredentials[key]={token,expiresAt};fetchUsage(token)
+    },reject,'select_account',false)).catch(reject)
+  }).then(result=>{
+    if(request===googleUsageRequests[key])googleUsage[key]={status:'ready',bytes:result.bytes,limit:result.limit,error:'',email:result.email}
+  }).catch(error=>{
+    if(request===googleUsageRequests[key])googleUsage[key]={...googleUsage[key],status:'error',error:error.message||'Could not read Google Drive storage usage.'}
+  }).finally(()=>{if(request===googleUsageRequests[key]){googleUsagePromises[key]=null;update()}});
+  return googleUsagePromises[key]}
+function storageUsageView(){
+  const wrap=el('div','storage-usage-grid'),supabase=storageGauge('Supabase Storage');
+  const limitDetails=el('details','storage-limit-details'),limitSummary=el('summary','','Set Supabase capacity');
+  const limitRow=el('div','storage-limit-row'),limitLabel=el('label','', 'Limit (GB)');
+  const limitInput=el('input');limitInput.type='number';limitInput.min='0.01';limitInput.step='0.1';
+  limitInput.placeholder='e.g. 15';limitInput.setAttribute('aria-label','Supabase storage limit in gigabytes');
+  const currentLimit=configuredSupabaseLimit();if(currentLimit)limitInput.value=(currentLimit/1e9).toString();
+  limitLabel.append(limitInput);
+  const saveLimit=el('button','btn ghost','Save');saveLimit.type='button';
+  const limitMessage=el('p','storage-limit-note','This limit is saved on this device. Set it to your Supabase plan allowance.');
+  limitRow.append(limitLabel,saveLimit);limitDetails.append(limitSummary,limitRow,limitMessage);
+  const updateSupabase=()=>{
+    const limit=configuredSupabaseLimit();
+    if(supabaseUsage.status==='loading'){
+      updateStorageGauge(supabase,'Checking…','Reading media bucket usage…',null)
+    }else if(supabaseUsage.status==='error'){
+      updateStorageGauge(supabase,'Unavailable',supabaseUsage.error,null)
+    }else if(supabaseUsage.status==='ready'){
+      const percent=limit?supabaseUsage.bytes/limit*100:null;
+      const state=percent===null?'Limit not set':percent>=100?'Over limit':Math.round(percent)+'% full';
+      const details=limit?formatUsageSize(supabaseUsage.bytes)+' of '+formatUsageSize(limit)+' used':
+        formatUsageSize(supabaseUsage.bytes)+' used · set capacity for percentage';
+      updateStorageGauge(supabase,state,details,percent)
+    }else updateStorageGauge(supabase,'Checking…','Storage usage has not been checked yet.',null);
+    supabase.action.textContent='Refresh';supabase.action.disabled=supabaseUsage.status==='loading';
+    supabase.action.onclick=()=>refreshSupabaseUsage(updateSupabase)
+  };
+  saveLimit.onclick=()=>{
+    const value=limitInput.value.trim(),gb=Number(value);
+    if(!value||!Number.isFinite(gb)||gb<=0){limitMessage.textContent='Enter a storage limit greater than 0 GB.';return}
+    try{
+      localStorage.setItem('gj_supabase_limit_gb',String(gb));
+      limitMessage.textContent='Supabase storage limit saved.';
+      updateSupabase()
+    }catch(error){limitMessage.textContent='Could not save this limit on the device: '+error.message}
+  };
+  supabase.action.setAttribute('aria-label','Refresh Supabase usage');
+  supabase.root.append(limitDetails);
+  updateSupabase();
+  if(supabaseUsage.status==='idle'||supabaseUsage.status==='loading')refreshSupabaseUsage(updateSupabase);
+
+  const updateGoogle=key=>{
+    const usage=googleUsage[key],gauge=googleGauges[key];
+    if(usage.status==='loading')updateStorageGauge(gauge,'Checking…','Reading Google Drive quota…',null);
+    else if(usage.status==='error')updateStorageGauge(gauge,'Unavailable',usage.error,null);
+    else if(usage.status==='ready'){
+      const percent=usage.limit?usage.bytes/usage.limit*100:null;
+      const state=percent===null?'Limit unavailable':percent>=100?'Over limit':Math.round(percent)+'% full';
+      const details=usage.limit?formatUsageSize(usage.bytes)+' of '+formatUsageSize(usage.limit)+' used':
+        formatUsageSize(usage.bytes)+' used · quota limit unavailable';
+      updateStorageGauge(gauge,state,details,percent,usage.email?'Account: '+usage.email:'')
+    }else updateStorageGauge(gauge,'Not connected','Connect this Google account to check usage.',null);
+    gauge.action.textContent=usage.status==='ready'?'Refresh':'Connect';
+    gauge.action.disabled=usage.status==='loading';
+    gauge.action.setAttribute('aria-label',(usage.status==='ready'?'Refresh ':'Connect ')+USERS[key].n+' Google Drive usage');
+    gauge.action.onclick=()=>refreshGoogleUsage(key,()=>updateGoogle(key))
+  };
+  const googleGauges={
+    gef:storageGauge('Gef · Google Drive'),
+    jini:storageGauge('Jini · Google Drive')};
+  updateGoogle('gef');updateGoogle('jini');
+  wrap.append(supabase.root,googleGauges.gef.root,googleGauges.jini.root);
+  wrap.append(el('p','storage-usage-note','Google account storage is shared with Gmail and Google Photos.'));
+  return wrap}
 function settingsView(){
   const w=el('div','set');
   const a=card('Where your files live','Photos and videos are saved in your Supabase project, so Gef and Jini see the same gallery on any device. Now: '+items.length+' items, and '+trash.length+' in Recently deleted.');
   const lb=el('button','btn','Download list backup');lb.onclick=exportList;
-  const tip=el('p','','Tip: open any photo or video and tap Download to save the original file. See your used space in Supabase under Storage.');
+  const tip=el('p','','Tip: open any photo or video and tap Download to save the original file. The Supabase meter above includes all files in the media bucket, including deleted items until they are permanently removed.');
   tip.style.marginTop='.8rem';a.append(lb,tip);
   const p=card('Change my password','Signed in as '+user.n+'. Use 12 or more characters.');
   const o=el('input'),n=el('input'),msg=el('p','err');
@@ -518,7 +695,7 @@ function settingsView(){
   const pb=el('button','btn','Change password');pb.style.marginTop='.6rem';
   pb.onclick=async()=>{const r=await changePw(userKey,o.value,n.value);msg.textContent=r.ok?'':r.msg;if(r.ok){o.value=n.value='';toast('Password changed')}};
   p.append(o,n,msg,pb);
-  w.append(a,musicSettingsView(),p);return w}
+  w.append(storageUsageView(),a,musicSettingsView(),p);return w}
 function musicSettingsView(){
   const c=card('Shared background music','Upload an MP3 and its cover photo. The player stays docked on the side; browsers may require you to press Play.');
   const current=el('p','music-current',backgroundTrack?'Current song: '+backgroundTrack.title:'No shared song uploaded yet.');
@@ -750,5 +927,5 @@ function openUpload(){
   const {data}=await sb.auth.getSession();
   if(data.session){const k=data.session.user.email.split('@')[0];
     if(USERS[k]){try{await loadItems();enter(k)}catch(e){$('#err').textContent='Could not load: '+e.message}}}
-  window.addEventListener('focus',async()=>{if(userKey){try{await loadItems();render()}catch(e){}}});
+  window.addEventListener('focus',async()=>{if(userKey){try{await loadItems();render()}catch(e){}try{await refreshProfilePhotos()}catch(error){profilePhotoLoadError(error)}}});
 })();

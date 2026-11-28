@@ -32,6 +32,24 @@
 <div id="app" class="hide">
   <header>
     <div class="brand">Gef <b>&amp;</b> Jini</div>
+    <div class="profile-pair" aria-label="Our profile pictures">
+      <div class="profile-entry">
+        <button class="profile-avatar-button" id="profileGefButton" type="button" aria-label="Change Gef's profile picture">
+          <img class="hide" id="profileGefPhoto" alt="">
+          <span class="profile-initial">G</span><span class="profile-camera" aria-hidden="true">+</span>
+        </button>
+        <span class="profile-name">Gef</span>
+        <input class="hide" id="profileGefFile" type="file" accept="image/*" aria-label="Choose Gef's profile picture">
+      </div>
+      <div class="profile-entry">
+        <button class="profile-avatar-button" id="profileJiniButton" type="button" aria-label="Change Jini's profile picture">
+          <img class="hide" id="profileJiniPhoto" alt="">
+          <span class="profile-initial">J</span><span class="profile-camera" aria-hidden="true">+</span>
+        </button>
+        <span class="profile-name">Jini</span>
+        <input class="hide" id="profileJiniFile" type="file" accept="image/*" aria-label="Choose Jini's profile picture">
+      </div>
+    </div>
     <input class="search" id="q" type="search" placeholder="Search by title, month or album" aria-label="Search">
     <button class="ic" id="theme" aria-label="Switch light or dark mode">◐</button>
     <button class="chip" id="me" aria-label="Sign out"><i id="mei"></i><span id="men"></span></button>

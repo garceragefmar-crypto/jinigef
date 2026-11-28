@@ -47,6 +47,69 @@ async function loadItems(){
     if(r.path)PATHS[r.id]=r.path;
     if(r.deleted_at){it.del=Date.parse(r.deleted_at);trash.push(it)}else items.push(it)})}
 
+async function loadProfilePhotos(){
+  const {data:rows,error}=await sb.from('profile_photos').select('user_key,path');
+  if(error)throw error;
+  const photos={gef:null,jini:null},valid=(rows||[]).filter(row=>photos.hasOwnProperty(row.user_key)&&row.path);
+  if(!valid.length)return photos;
+  const {data:urls,error:urlError}=await sb.storage.from('media').createSignedUrls(valid.map(row=>row.path),86400);
+  if(urlError)throw urlError;
+  const urlsByPath=new Map((urls||[]).filter(row=>row.path&&row.signedUrl).map(row=>[row.path,row.signedUrl]));
+  valid.forEach(row=>{
+    const url=urlsByPath.get(row.path);
+    if(!url)throw new Error('Could not create a display URL for '+row.user_key+"'s profile photo.");
+    photos[row.user_key]={path:row.path,url}
+  });
+  return photos}
+async function saveProfilePhoto(userKey,file,oldPath){
+  if(!['gef','jini'].includes(userKey))throw new Error('Unknown profile.');
+  if(!file||!file.type||!file.type.startsWith('image/'))throw new Error('Choose an image file for the profile picture.');
+  if(file.size>5*1048576)throw new Error('Profile pictures must be 5 MB or smaller.');
+  const path='profiles/'+userKey+'/'+uid()+'-'+(file.name||'profile-image').replace(/[^\w.-]/g,'_');
+  await uploadFile(path,file);
+  const {data:signed,error:signedError}=await sb.storage.from('media').createSignedUrl(path,86400);
+  if(signedError){
+    const {error:cleanupError}=await sb.storage.from('media').remove([path]);
+    if(cleanupError)throw new Error(signedError.message+' The uploaded image could not be cleaned up: '+cleanupError.message);
+    throw signedError
+  }
+  const {error}=await sb.from('profile_photos').upsert({
+    user_key:userKey,path,updated_at:new Date().toISOString()
+  },{onConflict:'user_key'});
+  if(error){
+    const {error:cleanupError}=await sb.storage.from('media').remove([path]);
+    if(cleanupError)throw new Error(error.message+' The uploaded image could not be cleaned up: '+cleanupError.message);
+    throw error
+  }
+  let cleanupError=null;
+  if(oldPath&&oldPath!==path){
+    const {error:removeError}=await sb.storage.from('media').remove([oldPath]);
+    cleanupError=removeError
+  }
+  return{path,url:signed.signedUrl,cleanupError}}
+
+async function getSupabaseStorageUsage(){
+  let bytes=0,files=0;
+  const pending=[''];
+  while(pending.length){
+    const path=pending.pop();
+    let offset=0;
+    while(true){
+      const {data,error}=await sb.storage.from('media').list(path,{limit:1000,offset});
+      if(error)throw error;
+      const entries=data||[];
+      entries.forEach(entry=>{
+        if(entry.id===null)pending.push(path?path+'/'+entry.name:entry.name);
+        else{
+          const size=Number(entry.metadata&&entry.metadata.size);
+          if(!Number.isFinite(size))throw new Error('Could not read the size of stored file "'+entry.name+'".');
+          bytes+=size;files++
+        }});
+      if(entries.length<1000)break;
+      offset+=entries.length
+    }}
+  return{bytes,files}}
+
 /* big files go up in 6 MB pieces and resume if the connection drops */
 async function uploadFile(path,file,onp){
   const {data:{session}}=await sb.auth.getSession();
