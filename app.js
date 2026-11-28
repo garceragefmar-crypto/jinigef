@@ -1,10 +1,87 @@
 const $=s=>document.querySelector(s);
 const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
+const DRIVE_SCOPE='https://www.googleapis.com/auth/drive.metadata.readonly';
+let driveAccessToken='',driveAccessTokenExpiresAt=0,driveIdentityPromise=null;
+const hasGoogleClientId=()=>typeof GOOGLE_CLIENT_ID==='string'&&/^[A-Za-z0-9._-]+\.apps\.googleusercontent\.com$/.test(GOOGLE_CLIENT_ID);
+function parseDriveLink(value){
+  let url;
+  try{url=new URL(value.trim())}catch{return{error:'Paste a valid Google Drive file link.'}}
+  if(!['http:','https:'].includes(url.protocol))return{error:'Paste a valid Google Drive file link.'};
+  if(!['drive.google.com','docs.google.com'].includes(url.hostname.toLowerCase()))return{error:'Paste a valid Google Drive file link.'};
+  if(url.hostname.toLowerCase()==='drive.google.com'){
+    const folder=url.pathname.match(/^\/drive\/(?:u\/\d+\/)?folders\/([^/]+)\/?$/);
+    if(folder)return isDriveId(folder[1])?{folderId:folder[1]}:{error:'Paste a valid Google Drive folder link.'}
+  }
+  let id='';
+  const file=url.pathname.match(/^\/file\/d\/([^/]+)\/(?:view|preview)\/?$/);
+  if(file)id=file[1];
+  else if(/^\/(?:open|uc)\/?$/.test(url.pathname))id=url.searchParams.get('id')||'';
+  return isDriveId(id)?{id}:{error:'Paste a valid Google Drive file link.'}
+}
+function loadGoogleIdentity(){
+  if(window.google&&window.google.accounts&&window.google.accounts.oauth2)return Promise.resolve();
+  if(driveIdentityPromise)return driveIdentityPromise;
+  driveIdentityPromise=new Promise((resolve,reject)=>{
+    const script=document.createElement('script');script.src='https://accounts.google.com/gsi/client';script.async=true;
+    script.onload=()=>window.google&&window.google.accounts&&window.google.accounts.oauth2
+      ?resolve():reject(new Error('Google sign-in did not load.'));
+    script.onerror=()=>reject(new Error('Could not load Google sign-in.'));
+    document.head.append(script)}).catch(error=>{driveIdentityPromise=null;throw error});
+  return driveIdentityPromise}
+function requestDriveAccessToken(onToken,onError){
+  if(!hasGoogleClientId()){
+    onError(new Error('Set your Google OAuth Web client ID in drive-config.js first.'));return}
+  if(!window.google||!window.google.accounts||!window.google.accounts.oauth2){
+    onError(new Error('Google sign-in is still loading. Try again in a moment.'));return}
+  try{
+    const client=window.google.accounts.oauth2.initTokenClient({
+      client_id:GOOGLE_CLIENT_ID,scope:DRIVE_SCOPE,
+      callback:response=>{
+        if(response.error){onError(new Error(response.error_description||response.error));return}
+        if(!response.access_token){onError(new Error('Google did not return an access token.'));return}
+        driveAccessToken=response.access_token;
+        driveAccessTokenExpiresAt=Date.now()+(Number(response.expires_in)||3600)*1000;
+        onToken()
+      },
+      error_callback:error=>onError(new Error(error.message||'Google sign-in was not completed.'))});
+    client.requestAccessToken({prompt:'consent'})
+  }catch(error){onError(error)}
+}
+async function listDriveFolder(folderId,token,onProgress){
+  const files=[];let pageToken='';
+  do{
+    const params=new URLSearchParams({
+      q:"'"+folderId+"' in parents and trashed = false",pageSize:'1000',orderBy:'name',
+      fields:'nextPageToken,files(id,name,mimeType)',supportsAllDrives:'true',includeItemsFromAllDrives:'true'});
+    if(pageToken)params.set('pageToken',pageToken);
+    const response=await fetch('https://www.googleapis.com/drive/v3/files?'+params.toString(),{
+      headers:{authorization:'Bearer '+token}});
+    let result;
+    try{result=await response.json()}catch{throw new Error('Google Drive returned an unreadable folder response.')}
+    if(!response.ok)throw new Error(result.error&&result.error.message||'Google Drive could not list this folder.');
+    if(!Array.isArray(result.files))throw new Error('Google Drive returned an invalid folder listing.');
+    files.push(...result.files.filter(file=>file&&isDriveId(file.id)&&typeof file.name==='string'&&
+      typeof file.mimeType==='string'&&(file.mimeType.startsWith('image/')||file.mimeType.startsWith('video/'))));
+    pageToken=result.nextPageToken||'';
+    if(onProgress)onProgress(files.length)
+  }while(pageToken);
+  return files
+}
+async function existingDriveIds(ids){
+  const found=new Set();
+  for(let i=0;i<ids.length;i+=100){
+    const {data,error}=await sb.from('media').select('drive_id').in('drive_id',ids.slice(i,i+100));
+    if(error)throw error;
+    (data||[]).forEach(row=>{if(row.drive_id)found.add(row.drive_id)})
+  }
+  return found
+}
 const USERS={gef:{n:'Gef',c:'#2F7F86'},jini:{n:'Jini',c:'#B3265B'}};
 const ALBUMS=['Trips','Dates','Home','Anniversary'];
 let items=[],trash=[];
 let nextId=100,view='timeline',album=null,query='',user=null,userKey=null,who='all',lbList=[],lbIdx=0;
 let backgroundTrack=null,musicError='',musicNotice='',musicCoverNotice='';
+let selectionMode=false,selectedItems=new Set();
 
 /* login */
 let pick=null;
@@ -20,7 +97,7 @@ $('#lform').onsubmit=async e=>{e.preventDefault();
     await loadItems();$('#err').textContent='';enter(pick)}
   catch(x){bad('Could not load your gallery: '+x.message+' (did you run setup.sql?)')}
   finally{btn.disabled=false}};
-$('#me').onclick=()=>{if(sb)sb.auth.signOut();const audio=$('#musicPlayer');audio.pause();audio.removeAttribute('src');audio.load();backgroundTrack=null;$('#musicBar').classList.add('hide');$('#app').classList.add('hide');$('#login').classList.remove('hide');$('#pw').value='';$('#err').textContent=''};
+$('#me').onclick=()=>{if(sb)sb.auth.signOut();driveAccessToken='';driveAccessTokenExpiresAt=0;const audio=$('#musicPlayer');audio.pause();audio.removeAttribute('src');audio.load();backgroundTrack=null;$('#musicBar').classList.add('hide');$('#app').classList.add('hide');$('#login').classList.remove('hide');$('#pw').value='';$('#err').textContent=''};
 $('#theme').onclick=()=>{const r=document.documentElement,dark=r.dataset.theme?r.dataset.theme==='dark':matchMedia('(prefers-color-scheme:dark)').matches;r.dataset.theme=dark?'light':'dark';ST.theme=r.dataset.theme;saveState()};
 
 function showMusicError(error){
@@ -112,31 +189,137 @@ function toast(m,undo){const t=el('div','toast',m);t.setAttribute('role','status
   document.body.append(t);setTimeout(()=>t.remove(),undo?6000:2200)}
 const bg=i=>`linear-gradient(145deg,hsl(${i.h} 68% 64%),hsl(${(i.h+45)%360} 58% 38%))`;
 function mediaEl(i,big){
+  if(i.driveId&&isDriveId(i.driveId)){
+    if(i.k==='v'&&!big){const card=el('div','drive-video-card');card.append(el('span','','▶'));return card}
+    if(i.k==='p'){
+      const m=el('img');m.src='https://drive.google.com/thumbnail?id='+i.driveId+'&sz=w'+(big?'1600':'640');
+      m.loading='lazy';m.referrerPolicy='no-referrer';m.alt=i.t;
+      m.onerror=()=>m.replaceWith(driveFallback(i));return m
+    }
+  }
   if(i.src){const m=el(i.k==='v'?'video':'img');m.src=i.src;if(i.k==='v'){m.muted=true;m.preload='metadata';if(big){m.controls=true;m.muted=false}}else m.alt=i.t;return m}
   const p=el('div','ph');p.style.background=bg(i);p.style.aspectRatio='1/'+i.r;return p}
+function driveFallback(i){const card=el('div','ph drive-fallback','Google Drive preview unavailable');card.setAttribute('role','img');card.setAttribute('aria-label',i.t+' preview unavailable');return card}
 function match(i){if(who!=='all'&&i.u!==who)return false;const q=query.trim().toLowerCase();if(!q)return true;
   const mo=new Date(i.d+'T00:00').toLocaleDateString('en',{month:'long',year:'numeric'}).toLowerCase();
   return (i.t+' '+i.a+' '+mo).toLowerCase().includes(q)}
+function toggleSelectedItem(id){
+  if(selectedItems.has(id))selectedItems.delete(id);else selectedItems.add(id);
+  render()
+}
 function tile(i,list){
   const w=el('div');w.style.position='relative';
   const b=el('button','tile');b.setAttribute('aria-label','Open '+i.t);b.append(mediaEl(i,false));
   if(i.k==='v')b.append(el('span','badge','▶ '+(i.dur||'Video')));
-  b.append(el('span','cap',i.t));const U=USERS[i.u];if(U){const up=el('span','up',U.n[0]);up.style.background=U.c;up.title='Uploaded by '+U.n;b.append(up)}b.onclick=()=>openLb(list,list.indexOf(i));
+  if(i.driveId)b.append(el('span','drive-badge'+(i.k==='v'?' video':''),'Google Drive'));
+  b.append(el('span','cap',i.t));const U=USERS[i.u];if(U){const up=el('span','up',U.n[0]);up.style.background=U.c;up.title='Uploaded by '+U.n;b.append(up)}
+  b.onclick=()=>selectionMode?toggleSelectedItem(i.id):openLb(list,list.indexOf(i));
   const h=el('button','heart'+(i.fav?' on':''),i.fav?'♥':'♡');h.setAttribute('aria-label',i.fav?'Remove favorite':'Add favorite');
   h.onclick=e=>{e.stopPropagation();i.fav=!i.fav;persist(i);render()};
-  w.style.breakInside='avoid';w.append(b,h);return w}
+  w.classList.toggle('selected-item',selectionMode&&selectedItems.has(i.id));
+  w.style.breakInside='avoid';w.append(b,h);
+  if(selectionMode){
+    const check=el('button','selection-check',selectedItems.has(i.id)?'✓':'');check.type='button';
+    check.setAttribute('aria-label',(selectedItems.has(i.id)?'Deselect ':'Select ')+i.t);
+    check.setAttribute('aria-pressed',String(selectedItems.has(i.id)));
+    check.onclick=e=>{e.stopPropagation();toggleSelectedItem(i.id)};w.append(check)
+  }
+  return w}
 function grid(list){const g=el('div','mas');list.forEach(i=>g.append(tile(i,list)));return g}
+function selectionToolbar(list){
+  if(!list.length)return null;
+  const bar=el('div','selection-toolbar');
+  const toggle=el('button','btn ghost',selectionMode?'Done selecting':'Select items');toggle.type='button';
+  toggle.onclick=()=>{selectionMode=!selectionMode;if(!selectionMode)selectedItems.clear();render()};
+  bar.append(toggle);
+  if(!selectionMode)return bar;
+  const visibleSelected=list.filter(i=>selectedItems.has(i.id)).length;
+  const selectAll=el('button','btn ghost',visibleSelected===list.length?'Deselect all':'Select all');selectAll.type='button';
+  selectAll.onclick=()=>{
+    if(visibleSelected===list.length)list.forEach(i=>selectedItems.delete(i.id));
+    else list.forEach(i=>selectedItems.add(i.id));
+    render()
+  };
+  const count=el('span','selection-count',visibleSelected+' selected');
+  const albumSelect=el('select','selection-album');albumSelect.setAttribute('aria-label','Destination album');
+  albumSelect.append(new Option('Move to album...',''));ALBUMS.forEach(a=>albumSelect.append(new Option(a,a)));
+  const move=el('button','btn','Move');move.type='button';move.disabled=!visibleSelected;
+  move.onclick=()=>{const destination=albumSelect.value;if(destination)moveSelectedItems(list,destination)};
+  const remove=el('button','btn ghost','Move to Deleted');remove.type='button';remove.disabled=!visibleSelected;
+  remove.onclick=()=>deleteSelectedItems(list);
+  bar.append(selectAll,count,albumSelect,move,remove);return bar
+}
+async function moveSelectedItems(list,destination){
+  const chosen=list.filter(i=>selectedItems.has(i.id));
+  if(!chosen.length)return;
+  let moved=0;const failures=[];
+  for(const item of chosen){
+    const previous=item.a;item.a=destination;
+    try{await persist(item);selectedItems.delete(item.id);moved++}
+    catch(error){item.a=previous;failures.push(item.t+': '+error.message)}
+  }
+  render();
+  if(failures.length)toast(moved+' moved; '+failures.length+' failed: '+failures[0]);
+  else toast('Moved '+moved+' item'+(moved===1?'':'s')+' to '+destination+'.')
+}
+async function deleteSelectedItems(list){
+  const chosen=list.filter(i=>selectedItems.has(i.id));
+  if(!chosen.length||!confirm('Move '+chosen.length+' selected item'+(chosen.length===1?'':'s')+' to Recently Deleted? You can restore them for 30 days.'))return;
+  let deleted=0;const failures=[];
+  for(const item of chosen){
+    const previousDeleted=item.del;
+    item.del=Date.now();
+    try{
+      await persist(item);
+      items.splice(items.indexOf(item),1);trash.push(item);selectedItems.delete(item.id);deleted++
+    }catch(error){item.del=previousDeleted;failures.push(item.t+': '+error.message)}
+  }
+  selectionMode=false;render();
+  if(failures.length)toast(deleted+' moved to Recently Deleted; '+failures.length+' failed: '+failures[0]);
+  else toast('Moved '+deleted+' item'+(deleted===1?'':'s')+' to Recently Deleted.')
+}
+async function permanentlyDeleteItems(list){
+  if(!list.length||!confirm('Permanently delete '+list.length+' selected item'+(list.length===1?'':'s')+'? This cannot be undone.'))return;
+  let deleted=0;const failures=[];
+  for(const item of list){
+    try{
+      await dbDel(item.id);
+      const index=trash.indexOf(item);if(index!==-1)trash.splice(index,1);
+      selectedItems.delete(item.id);deleted++
+    }catch(error){failures.push(item.t+': '+error.message)}
+  }
+  render();
+  if(failures.length)toast(deleted+' permanently deleted; '+failures.length+' failed: '+failures[0]);
+  else toast('Permanently deleted '+deleted+' item'+(deleted===1?'':'s')+'.')
+}
+async function restoreItems(list){
+  if(!list.length)return;
+  let restored=0;const failures=[];
+  for(const item of list){
+    const previousDeleted=item.del;delete item.del;
+    try{
+      await persist(item);
+      const index=trash.indexOf(item);if(index!==-1)trash.splice(index,1);
+      items.push(item);selectedItems.delete(item.id);restored++
+    }catch(error){item.del=previousDeleted;failures.push(item.t+': '+error.message)}
+  }
+  render();
+  if(failures.length)toast(restored+' restored; '+failures.length+' failed: '+failures[0]);
+  else toast('Restored '+restored+' item'+(restored===1?'':'s')+'.')
+}
 
 /* views */
 function render(){
   const tabs=[['timeline','Timeline'],['calendar','Calendar'],['albums','Albums'],['favs','Favorites'],['trash','Deleted'],['settings','Storage']];
-  [$('#tabs'),$('#btabs')].forEach(c=>{c.replaceChildren();tabs.forEach(([k,l])=>{const b=el('button','',l);if(view===k||(k==='albums'&&album))b.setAttribute('aria-current','page');b.onclick=()=>{view=k;album=null;render()};c.append(b)})});
-  const m=$('#main');m.replaceChildren();if((view!=='albums'&&view!=='calendar'&&view!=='settings'&&view!=='trash')||album){const f=el('div','fl');[['all','Everyone'],['gef','Gef'],['jini','Jini']].forEach(([k,l])=>{const b=el('button','',k==='all'?l:'By '+l);b.setAttribute('aria-pressed',who===k);b.onclick=()=>{who=k;render()};f.append(b)});m.append(f)}
+  [$('#tabs'),$('#btabs')].forEach(c=>{c.replaceChildren();tabs.forEach(([k,l])=>{const b=el('button','',l);if(view===k||(k==='albums'&&album))b.setAttribute('aria-current','page');b.onclick=()=>{view=k;album=null;selectionMode=false;selectedItems.clear();render()};c.append(b)})});
+  const m=$('#main');m.replaceChildren();if((view!=='albums'&&view!=='calendar'&&view!=='settings'&&view!=='trash')||album){const f=el('div','fl');[['all','Everyone'],['gef','Gef'],['jini','Jini']].forEach(([k,l])=>{const b=el('button','',k==='all'?l:'By '+l);b.setAttribute('aria-pressed',who===k);b.onclick=()=>{who=k;selectedItems.clear();render()};f.append(b)});m.append(f)}
   const sorted=[...items].sort((a,b)=>b.d.localeCompare(a.d)).filter(match);
   const hero=(t,p)=>{const h=el('div','hero');const d=el('div');d.append(el('h2','',t),el('p','',p));h.append(d);return h};
+  const selectable=view==='trash'?trash:album?sorted.filter(i=>i.a===album):view==='favs'?sorted.filter(i=>i.fav):view==='timeline'?sorted:[];
+  const visibleIds=new Set(selectable.map(i=>i.id));selectedItems=new Set([...selectedItems].filter(id=>visibleIds.has(id)));
   if(view==='calendar'){m.append(hero('Our calendar','Together since December 10, 2024.'),calendarView());return}
-  if(album){const l=sorted.filter(i=>i.a===album);const h=hero(album,l.length+' memories');const back=el('button','btn ghost','Back to albums');back.onclick=()=>{album=null;render()};const ren=el('button','btn','Rename');ren.onclick=()=>nameDialog('Rename album',album,v=>{const old=album;
-    renameAlbumDB(old,v).then(()=>{[...items,...trash].forEach(i=>{if(i.a===old)i.a=v});ALBUMS[ALBUMS.indexOf(old)]=v;album=v;render();toast('Renamed to "'+v+'"')}).catch(x=>toast(x.message))});const bg2=el('div');bg2.style.cssText='display:flex;gap:.5rem;flex-wrap:wrap';bg2.append(ren,back);h.append(bg2);m.append(h);m.append(l.length?grid(l):empty());return}
+  if(album){const l=selectable;const h=hero(album,l.length+' memories');const back=el('button','btn ghost','Back to albums');back.onclick=()=>{album=null;selectionMode=false;selectedItems.clear();render()};const ren=el('button','btn','Rename');ren.onclick=()=>nameDialog('Rename album',album,v=>{const old=album;
+    renameAlbumDB(old,v).then(()=>{[...items,...trash].forEach(i=>{if(i.a===old)i.a=v});ALBUMS[ALBUMS.indexOf(old)]=v;album=v;render();toast('Renamed to "'+v+'"')}).catch(x=>toast(x.message))});const del=el('button','btn ghost','Delete album');del.onclick=()=>deleteAlbum(album);const bg2=el('div');bg2.style.cssText='display:flex;gap:.5rem;flex-wrap:wrap';bg2.append(ren,del,back);h.append(bg2);m.append(h);const tools=selectionToolbar(l);if(tools)m.append(tools);m.append(l.length?grid(l):empty());return}
   if(view==='trash'){m.append(hero('Recently deleted','Items wait here for 30 days, then they are removed for good.'),trashView());return}
   if(view==='settings'){m.append(hero('Storage & backup','Where your memories live, and where the safety copy goes.'),settingsView());return}
   if(view==='albums'){const ah=hero('Albums','Group your memories by story.');const nb=el('button','btn','+ New album');nb.onclick=()=>nameDialog('New album','',v=>{createAlbumDB(v).then(()=>{render();toast('Album "'+v+'" created')}).catch(x=>toast(x.message))});ah.append(nb);m.append(ah);const g=el('div','albums');
@@ -148,16 +331,32 @@ function render(){
       const t=el('div','t');t.append(el('h3','',a),el('small','',l.length+' items'));open.append(c,t);
       open.setAttribute('role','button');open.setAttribute('aria-label','Open album '+a);open.tabIndex=0;
       open.onclick=()=>{album=a;render()};open.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();open.click()}};
-      const choose=el('button','btn ghost album-cover-button','Choose cover');choose.type='button';choose.onclick=()=>coverDialog(a);
-      b.append(open,choose);g.append(b)});m.append(g);return}
-  if(view==='favs'){const l=sorted.filter(i=>i.fav);m.append(hero('Favorites',l.length+' hearts'));m.append(l.length?grid(l):empty('Tap the heart on any photo or video to keep it here.'));return}
+      const choose=el('button','btn ghost','Choose cover');choose.type='button';choose.onclick=()=>coverDialog(a);
+      const del=el('button','btn ghost','Delete album');del.type='button';del.onclick=()=>deleteAlbum(a);
+      const actions=el('div','album-actions');actions.append(choose,del);
+      b.append(open,actions);g.append(b)});m.append(g);return}
+  if(view==='favs'){const l=selectable;m.append(hero('Favorites',l.length+' hearts'));const tools=selectionToolbar(l);if(tools)m.append(tools);m.append(l.length?grid(l):empty('Tap the heart on any photo or video to keep it here.'));return}
   m.append(hero('Our timeline',sorted.length+' photos and videos'));
+  const tools=selectionToolbar(sorted);if(tools)m.append(tools);
   if(!sorted.length){m.append(empty());return}
   const by={};sorted.forEach(i=>(by[i.d.slice(0,7)]??=[]).push(i));
   Object.keys(by).sort().reverse().forEach(k=>{const h=el('h3','mo',new Date(k+'-01T00:00').toLocaleDateString('en',{month:'long',year:'numeric'}));h.append(el('span','',by[k].length+' items'));m.append(h,grid2(by[k],sorted))})
 }
 function grid2(list,all){const g=el('div','mas');list.forEach(i=>g.append(tile(i,all)));return g}
 function empty(t){const e=el('div','empty',t||'Nothing here yet. Tap + to upload your first memory.');return e}
+
+async function deleteAlbum(name){
+  const mediaCount=[...items,...trash].filter(i=>i.a===name).length;
+  const detail=mediaCount?' Its '+mediaCount+' photo/video item'+(mediaCount===1?'':'s')+' will stay in your gallery.':'';
+  if(!confirm('Delete the album "'+name+'"?'+detail))return;
+  try{
+    await deleteAlbumDB(name);
+    [...items,...trash].forEach(i=>{if(i.a===name)i.a=''});
+    if(album===name)album=null;
+    selectionMode=false;selectedItems.clear();render();
+    toast('Album deleted. Its media remain in your gallery.')
+  }catch(error){toast(error.message)}
+}
 
 function coverDialog(name){
   const photos=items.filter(i=>i.a===name&&i.k!=='v');
@@ -269,14 +468,41 @@ function nameDialog(title,init,ok){
 function trashView(){
   const w=el('div');
   if(!trash.length){w.append(empty('Nothing here. Deleted photos and videos wait here for 30 days.'));return w}
+  const bar=el('div','selection-toolbar');
+  const toggle=el('button','btn ghost',selectionMode?'Done selecting':'Select items');toggle.type='button';
+  toggle.onclick=()=>{selectionMode=!selectionMode;if(!selectionMode)selectedItems.clear();render()};
+  bar.append(toggle);
+  if(selectionMode){
+    const visibleSelected=trash.filter(it=>selectedItems.has(it.id)).length;
+    const selectAll=el('button','btn ghost',visibleSelected===trash.length?'Deselect all':'Select all');selectAll.type='button';
+    selectAll.onclick=()=>{
+      if(visibleSelected===trash.length)trash.forEach(it=>selectedItems.delete(it.id));
+      else trash.forEach(it=>selectedItems.add(it.id));
+      render()
+    };
+    const count=el('span','selection-count',visibleSelected+' selected');
+    const restore=el('button','btn','Restore selected');restore.type='button';restore.disabled=!visibleSelected;
+    restore.onclick=()=>restoreItems(trash.filter(it=>selectedItems.has(it.id)));
+    const remove=el('button','btn ghost','Delete forever');remove.type='button';remove.disabled=!visibleSelected;
+    remove.onclick=()=>permanentlyDeleteItems(trash.filter(it=>selectedItems.has(it.id)));
+    bar.append(selectAll,count,restore,remove)
+  }
+  w.append(bar);
   const g=el('div','mas');
   trash.forEach(it=>{
     const t=el('div','tile');t.style.cursor='default';t.append(mediaEl(it,false));
+    if(it.driveId)t.append(el('span','drive-badge'+(it.k==='v'?' video':''),'Google Drive'));
     t.append(el('span','cap',it.t+' · '+Math.max(0,30-Math.floor((Date.now()-it.del)/864e5))+' days left'));
     const bar=el('div','tr');
-    const rs=el('button','btn','Restore');rs.onclick=()=>{trash.splice(trash.indexOf(it),1);delete it.del;items.push(it);persist(it);render();toast('Restored')};
-    const fo=el('button','btn ghost','Delete forever');fo.onclick=()=>{if(!confirm('Delete forever? This cannot be undone.'))return;trash.splice(trash.indexOf(it),1);dbDel(it.id);render()};
-    bar.append(rs,fo);const wrap=el('div');wrap.style.cssText='break-inside:avoid;margin-bottom:.7rem';wrap.append(t,bar);g.append(wrap)});
+    const rs=el('button','btn','Restore');rs.onclick=()=>restoreItems([it]);
+    const fo=el('button','btn ghost','Delete forever');fo.onclick=()=>permanentlyDeleteItems([it]);
+    bar.append(rs,fo);const wrap=el('div');wrap.style.cssText='break-inside:avoid;margin-bottom:.7rem;position:relative';
+    wrap.classList.toggle('selected-item',selectionMode&&selectedItems.has(it.id));wrap.append(t,bar);
+    if(selectionMode){const check=el('button','selection-check',selectedItems.has(it.id)?'✓':'');check.type='button';
+      check.setAttribute('aria-label',(selectedItems.has(it.id)?'Deselect ':'Select ')+it.t);
+      check.setAttribute('aria-pressed',String(selectedItems.has(it.id)));
+      check.onclick=e=>{e.stopPropagation();toggleSelectedItem(it.id)};wrap.append(check)}
+    g.append(wrap)});
   w.append(g);return w}
 /* storage & settings */
 function card(t,d){const c=el('div','sc');c.append(el('h3','',t),el('p','',d));return c}
@@ -378,10 +604,19 @@ function drawLb(){document.querySelector('.lb')?.remove();const it=lbList[lbIdx]
   del.onclick=()=>{if(!confirm('Move "'+it.t+'" to Recently deleted? You can restore it for 30 days.'))return;
     const at=items.indexOf(it);items.splice(at,1);it.del=Date.now();trash.push(it);persist(it);closeLb();render();
     toast('Moved to Recently deleted',()=>{trash.splice(trash.indexOf(it),1);delete it.del;items.splice(at,0,it);persist(it);render()})};
-  const dlb=el('button','x','Download');dlb.onclick=()=>downloadItem(it);
-  top.append(x,hb,dlb,del);
+  top.append(x,hb);
+  if(it.driveId&&isDriveId(it.driveId)){
+    const driveLink=el('a','x drive-open','Open in Drive');driveLink.href='https://drive.google.com/file/d/'+it.driveId+'/view';
+    driveLink.target='_blank';driveLink.rel='noopener noreferrer';top.append(driveLink,del)
+  }else{
+    const dlb=el('button','x','Download');dlb.onclick=()=>downloadItem(it);top.append(dlb,del)
+  }
   const st=el('div','st');
-  if(it.k==='v'&&!it.src){const p=mediaEl(it);p.style.display='grid';p.style.placeItems='center';p.append(el('span','', '▶ '+it.dur));p.lastChild.style.cssText='font-size:2rem';st.append(p)}else st.append(mediaEl(it,true));
+  if(it.driveId&&isDriveId(it.driveId)&&it.k==='v'){
+    const frame=el('iframe');frame.src='https://drive.google.com/file/d/'+it.driveId+'/preview';
+    frame.allow='autoplay; fullscreen';frame.allowFullscreen=true;frame.loading='lazy';frame.referrerPolicy='no-referrer';
+    frame.title=it.t;st.append(frame)
+  }else if(it.k==='v'&&!it.src){const p=mediaEl(it);p.style.display='grid';p.style.placeItems='center';p.append(el('span','', '▶ '+it.dur));p.lastChild.style.cssText='font-size:2rem';st.append(p)}else st.append(mediaEl(it,true));
   const pv=el('button','nv','‹'),nx=el('button','nv','›');pv.style.left='.6rem';nx.style.right='.6rem';pv.setAttribute('aria-label','Previous');nx.setAttribute('aria-label','Next');
   pv.onclick=()=>step(-1);nx.onclick=()=>step(1);
   const ft=el('div','ft');ft.append(el('h3','',it.t),el('small','',new Date(it.d+'T00:00').toLocaleDateString('en',{dateStyle:'long'})+' · '+it.a+' · Uploaded by '+(USERS[it.u]?USERS[it.u].n:'Unknown')));
@@ -393,6 +628,100 @@ document.addEventListener('keydown',e=>{if(!document.querySelector('.lb'))return
 /* upload */
 $('#q').oninput=e=>{query=e.target.value;render()};
 $('#fab').onclick=openUpload;
+$('#driveFab').onclick=openDriveDialog;
+function openDriveDialog(){
+  const ov=el('div','ov'),md=el('div','modal');md.setAttribute('role','dialog');md.setAttribute('aria-label','Add a Google Drive link');
+  md.append(el('h2','','Add a Drive link'));
+  const link=el('input','nm');link.type='url';link.placeholder='Paste a Google Drive share link';link.setAttribute('aria-label','Drive link');
+  const title=el('input','nm');title.type='text';title.maxLength=120;title.placeholder='Title';title.setAttribute('aria-label','Title');
+  const kind=el('select');kind.setAttribute('aria-label','Type');
+  kind.append(new Option('Video','video'),new Option('Photo','photo'));
+  const albumSelect=el('select');albumSelect.setAttribute('aria-label','Album');albumSelect.append(new Option('No album',''));
+  ALBUMS.forEach(name=>albumSelect.append(new Option(name,name)));
+  if(album)albumSelect.value=album;
+  const linkWrap=el('label','row','Drive link');linkWrap.append(link);
+  const titleWrap=el('label','row','Title');titleWrap.append(title);
+  const kindWrap=el('label','row','Type');kindWrap.append(kind);
+  const albumWrap=el('label','row','Album');albumWrap.append(albumSelect);
+  const note=el('p','calendar-legend',"Share the file as 'Anyone with the link - Viewer', or it may not load.");
+  const folderNote=el('p','calendar-legend','Folder import adds supported photos and videos directly inside the folder. Nested folders and other file types are skipped.');
+  folderNote.classList.add('hide');
+  const driveStatus=el('p','calendar-legend');driveStatus.setAttribute('role','status');driveStatus.setAttribute('aria-live','polite');
+  const error=el('p','err');error.setAttribute('role','alert');error.style.overflowWrap='anywhere';
+  const cancel=el('button','btn ghost','Cancel');cancel.type='button';cancel.onclick=()=>ov.remove();
+  const connect=el('button','btn ghost','Connect Google Drive');connect.type='button';connect.classList.add('hide');
+  const save=el('button','btn','Add link');save.type='button';
+  const updateLinkType=()=>{
+    const parsed=parseDriveLink(link.value),isFolder=!!parsed.folderId;
+    titleWrap.classList.toggle('hide',isFolder);kindWrap.classList.toggle('hide',isFolder);
+    folderNote.classList.toggle('hide',!isFolder);connect.classList.toggle('hide',!isFolder);
+    save.textContent=isFolder?'Import folder':'Add link';
+    if(!isFolder){driveStatus.textContent='';connect.disabled=false;return}
+    if(driveAccessToken&&driveAccessTokenExpiresAt>Date.now()){
+      driveStatus.textContent='Google Drive is connected for this browser session.';connect.disabled=false;return}
+    driveStatus.textContent=hasGoogleClientId()?'Loading Google sign-in...':'Set the Google OAuth Web client ID in drive-config.js.';
+    connect.disabled=!hasGoogleClientId();
+    const folderId=parsed.folderId;
+    if(hasGoogleClientId())loadGoogleIdentity().then(()=>{
+      if(parseDriveLink(link.value).folderId!==folderId)return;
+      if(!driveAccessToken)driveStatus.textContent='Connect Google Drive to import this folder.';
+      connect.disabled=false
+    }).catch(e=>{if(parseDriveLink(link.value).folderId===folderId)driveStatus.textContent=e.message;connect.disabled=false})
+  };
+  link.oninput=updateLinkType;
+  connect.onclick=()=>{
+    if(!hasGoogleClientId()){driveStatus.textContent='Set your Google OAuth Web client ID in drive-config.js first.';return}
+    connect.disabled=true;driveStatus.textContent='Waiting for Google authorization...';
+    requestDriveAccessToken(()=>{
+      connect.disabled=false;driveStatus.textContent='Google Drive connected for this browser session.'
+    },e=>{
+      connect.disabled=false;driveStatus.textContent='Could not connect Google Drive: '+e.message
+    })
+  };
+  save.onclick=async()=>{
+    const parsed=parseDriveLink(link.value);
+    if(parsed.error){error.textContent=parsed.error;return}
+    save.disabled=true;error.textContent='';
+    if(parsed.folderId){
+      if(!driveAccessToken||driveAccessTokenExpiresAt<=Date.now()){
+        error.textContent='Connect Google Drive before importing this folder.';save.disabled=false;return}
+      const token=driveAccessToken;
+      try{
+        driveStatus.textContent='Reading files from the folder...';
+        const files=await listDriveFolder(parsed.folderId,token,count=>{driveStatus.textContent='Found '+count+' supported photos/videos so far...'});
+        if(!files.length)throw new Error('No supported photos or videos were found directly inside this folder.');
+        const existing=await existingDriveIds(files.map(file=>file.id));
+        const newFiles=files.filter(file=>!existing.has(file.id));
+        const skipped=files.length-newFiles.length;
+        if(!newFiles.length){
+          driveStatus.textContent='All '+files.length+' supported files are already in the gallery.';
+          save.disabled=false;return}
+        const day=localDateKey(new Date());
+        const imported=newFiles.map(file=>({id:uid(),t:file.name.replace(/\.[^.]+$/,'')||'Untitled',d:day,uploadedOn:day,
+          k:file.mimeType.startsWith('video/')?'v':'p',a:albumSelect.value,fav:false,u:userKey,driveId:file.id,newDrive:true}));
+        driveStatus.textContent='Saving '+imported.length+' items to the gallery...';
+        try{await persistDriveBatch(imported)}
+        catch(e){
+          const saved=e.savedItems||[];
+          if(saved.length){items.unshift(...saved);view='timeline';album=null;render()}
+          error.textContent=e.message;save.disabled=false;return
+        }
+        items.unshift(...imported);ov.remove();view='timeline';album=null;render();
+        toast('Added '+imported.length+' Drive item'+(imported.length===1?'':'s')+
+          (skipped?' ('+skipped+' already in the gallery)':''));return
+      }catch(e){error.textContent='Folder import failed: '+e.message;save.disabled=false;return}
+    }
+    const item={id:uid(),t:title.value.trim()||'Untitled',d:localDateKey(new Date()),uploadedOn:localDateKey(new Date()),
+      k:kind.value==='photo'?'p':'v',a:albumSelect.value,fav:false,u:userKey,driveId:parsed.id,newDrive:true};
+    try{
+      await persist(item);items.unshift(item);ov.remove();view='timeline';album=null;render();toast('Drive link added')
+    }catch(e){error.textContent='Could not save this Drive link: '+e.message;save.disabled=false}
+  };
+  const actions=el('div','mrow'),buttons=el('div');buttons.style.cssText='display:flex;gap:.5rem;flex-wrap:wrap';
+  buttons.append(cancel,connect,save);actions.append(buttons);
+  md.append(linkWrap,titleWrap,kindWrap,albumWrap,note,folderNote,driveStatus,error,actions);
+  ov.append(md);ov.onclick=e=>{if(e.target===ov)ov.remove()};document.body.append(ov);link.focus()
+}
 function openUpload(){
   const ov=el('div','ov'),md=el('div','modal');md.setAttribute('role','dialog');md.setAttribute('aria-label','Upload');
   md.append(el('h2','','Add to our story'));

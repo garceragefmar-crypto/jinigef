@@ -70,6 +70,15 @@ main{max-width:1200px;margin:auto;padding:1rem 1rem 6rem}
 .fl{display:flex;gap:.4rem;margin-bottom:.5rem}
 .fl button{border:1px solid var(--line);background:var(--card);border-radius:999px;padding:.3rem .9rem;font-size:.9rem}
 .fl button[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:#fff}
+.selection-toolbar{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin:0 0 1rem;padding:.7rem;background:var(--card);border:1px solid var(--line);border-radius:16px}
+.selection-toolbar .btn{padding:.45rem .8rem;font-size:.9rem}
+.selection-count{color:var(--mute);font-size:.9rem;font-weight:700}
+.selection-album{max-width:220px}
+.selection-check{position:absolute;z-index:3;top:.55rem;left:.55rem;width:32px;height:32px;border:2px solid #fff;border-radius:50%;background:rgba(25,18,32,.65);color:#fff;font-size:1.05rem;font-weight:700;box-shadow:0 2px 8px rgba(0,0,0,.25)}
+.selection-check[aria-pressed=true]{background:var(--acc);border-color:#fff}
+.selected-item .tile{outline:3px solid var(--acc);outline-offset:1px}
+.selection-check:focus-visible{outline:3px solid var(--acc2);outline-offset:2px}
+@media(max-width:699px){.selection-toolbar{gap:.4rem;padding:.55rem}.selection-toolbar .btn{padding:.4rem .65rem;font-size:.82rem}.selection-album{flex:1;min-width:145px}}
 .badge{position:absolute;top:.5rem;left:.5rem;background:rgba(0,0,0,.55);border-radius:999px;padding:.1rem .55rem;font-size:.75rem}
 .heart{position:absolute;top:.4rem;right:.4rem;width:34px;height:34px;border-radius:50%;border:0;background:rgba(0,0,0,.35);color:#fff;font-size:1.05rem;display:grid;place-items:center}
 .heart.on{background:var(--acc)}
@@ -80,7 +89,8 @@ main{max-width:1200px;margin:auto;padding:1rem 1rem 6rem}
 .alb-open>img,.alb-open>video{display:block;width:100%;height:150px;object-fit:cover}
 .alb div.t{padding:.8rem 1rem}
 .alb small{color:var(--mute)}
-.album-cover-button{margin:0 .8rem .8rem;padding:.4rem .8rem;font-size:.85rem}
+.album-actions{display:flex;gap:.45rem;flex-wrap:wrap;padding:0 .8rem .8rem}
+.album-actions .btn{padding:.4rem .8rem;font-size:.85rem}
 .cover-options{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:.7rem;margin-top:1rem}
 .cover-upload-note{margin:.45rem 0 1rem}
 .cover-option{min-width:0;border:1px solid var(--line);border-radius:14px;overflow:hidden;padding:0;background:var(--bg);color:var(--ink);text-align:left}
@@ -89,8 +99,9 @@ main{max-width:1200px;margin:auto;padding:1rem 1rem 6rem}
 .empty{text-align:center;padding:3.5rem 1rem;color:var(--mute)}
 .bnav{position:fixed;left:0;right:0;bottom:0;z-index:25;background:var(--card);border-top:1px solid var(--line);display:none;justify-content:space-around;padding:.4rem .5rem calc(.4rem + env(safe-area-inset-bottom,0px))}
 @media(max-width:699px){.bnav{display:flex}nav.top{display:none}.chip span{display:none}.chip{padding:.2rem}}
-.fab{position:fixed;right:1.2rem;bottom:calc(5rem + env(safe-area-inset-bottom,0px));z-index:26;width:56px;height:56px;border-radius:50%;border:0;background:var(--acc);color:#fff;font-size:1.8rem;box-shadow:0 10px 24px -8px var(--acc)}
-@media(min-width:700px){.fab{bottom:1.5rem}}
+.fab-group{position:fixed;right:1.2rem;bottom:calc(5rem + env(safe-area-inset-bottom,0px));z-index:26;display:flex;align-items:center;gap:.6rem}
+.fab{width:56px;height:56px;border-radius:50%;border:0;background:var(--acc);color:#fff;font-size:1.8rem;box-shadow:0 10px 24px -8px var(--acc)}
+@media(min-width:700px){.fab-group{bottom:1.5rem}}
 /* modal + lightbox */
 .ov{position:fixed;inset:0;z-index:50;background:rgba(15,10,20,.7);display:grid;place-items:center;padding:1rem}
 .modal{background:var(--card);border-radius:24px;padding:1.4rem;width:100%;max-width:520px;max-height:90vh;overflow:auto}
@@ -122,6 +133,15 @@ select{padding:.55rem .8rem;border-radius:12px;border:1px solid var(--line);back
 .music-selection,.music-message{margin:.45rem 0;font-size:.9rem}
 .music-selection{color:var(--mute)}
 .music-message{color:var(--acc);overflow-wrap:anywhere;min-height:1.4rem}
+.drive-fallback{display:grid;place-items:center;min-height:150px;padding:1rem;background:linear-gradient(145deg,color-mix(in srgb,var(--acc2) 28%,var(--card)),var(--line));color:var(--mute);text-align:center;font-size:.85rem}
+.drive-video-card{display:grid;place-items:center;aspect-ratio:16/9;background:linear-gradient(145deg,color-mix(in srgb,var(--acc2) 40%,var(--card)),var(--line));color:var(--ink);font-size:2.5rem}
+.drive-badge{position:absolute;top:.5rem;left:.5rem;background:rgba(0,0,0,.62);border-radius:999px;padding:.1rem .5rem;font-size:.68rem;z-index:2}
+.drive-badge.video{top:2.2rem}
+.drive-open{display:inline-block;margin-left:.5rem;border:1px solid rgba(255,255,255,.35);border-radius:999px;padding:.45rem .9rem;color:#fff;text-decoration:none}
+.lb .st iframe{width:min(90vw,1100px);height:min(68vh,720px);border:0}
+.lb .st .drive-fallback{width:min(86vw,900px);min-height:250px}
+.lb a.x{border:0;background:rgba(255,255,255,.14);color:#fff;border-radius:999px;padding:.45rem .9rem}
+@media(max-width:420px){.fab-group{right:.75rem;gap:.35rem}.fab-group>#driveFab{padding:.55rem .75rem;font-size:.82rem}}
 .music-actions{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.7rem}
 @media(max-width:699px){.music-bar{top:auto;right:.7rem;bottom:calc(5rem + env(safe-area-inset-bottom,0px));transform:none;width:min(224px,calc(100vw - 1.4rem));min-height:240px;padding:.65rem;border-radius:18px;gap:.4rem}.music-name{font-size:1rem}.music-status{font-size:.72rem}.music-bar audio{height:34px}}
 .calendar-wrap{display:grid;gap:1rem;max-width:760px}

@@ -49,12 +49,16 @@
   </div>
   <main id="main"></main>
   <div class="bnav" id="btabs"></div>
-  <button class="fab" id="fab" aria-label="Upload photos or videos">+</button>
+  <div class="fab-group">
+    <button class="btn ghost" id="driveFab" type="button">+ Drive link</button>
+    <button class="fab" id="fab" aria-label="Upload photos or videos">+</button>
+  </div>
 </div>
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/tus-js-client@4.1.0/dist/tus.min.js"></script>
 <script src="config.js"></script>
+<script src="drive-config.js"></script>
 <script src="store.js"></script>
 <script src="app.js"></script>
 </body>

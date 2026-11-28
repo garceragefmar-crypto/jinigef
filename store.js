@@ -2,6 +2,7 @@
 const sb=(window.supabase&&/^https:\/\//.test(SUPABASE_URL)&&SUPABASE_KEY&&!/PASTE/.test(SUPABASE_KEY))?window.supabase.createClient(SUPABASE_URL,SUPABASE_KEY):null;
 const DOMAIN='gefandjini.app';
 const uid=()=>crypto.randomUUID?crypto.randomUUID():'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,c=>{const r=crypto.getRandomValues(new Uint8Array(1))[0]&15;return(c==='x'?r:(r&3|8)).toString(16)});
+const isDriveId=id=>typeof id==='string'&&/^[A-Za-z0-9_-]{10,}$/.test(id);
 const localDateKey=value=>{const d=new Date(value);return[d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-')};
 let ST,ALBUMROWS=[],PATHS={};
 function loadState(){let s={};try{s=JSON.parse(localStorage.getItem('gj_state')||'{}')}catch(e){}return{theme:null,...s}}
@@ -30,13 +31,20 @@ async function loadItems(){
   ALBUMROWS=rows;ALBUMS.splice(0,ALBUMS.length,...rows.map(r=>r.name));
   let list=m.data;const cut=Date.now()-30*864e5;
   const old=list.filter(r=>r.deleted_at&&Date.parse(r.deleted_at)<cut);
-  if(old.length){await sb.storage.from('media').remove(old.map(r=>r.path));await sb.from('media').delete().in('id',old.map(r=>r.id));list=list.filter(r=>!old.includes(r))}
-  const {data:urls}=list.length?await sb.storage.from('media').createSignedUrls(list.map(r=>r.path),3600):{data:[]};
+  if(old.length){
+    const oldPaths=old.map(r=>r.path).filter(Boolean);
+    if(oldPaths.length)await sb.storage.from('media').remove(oldPaths);
+    await sb.from('media').delete().in('id',old.map(r=>r.id));list=list.filter(r=>!old.includes(r))}
+  const pathRows=list.filter(r=>r.path);
+  const {data:urls}=pathRows.length?await sb.storage.from('media').createSignedUrls(pathRows.map(r=>r.path),3600):{data:[]};
+  const urlsByPath=new Map((urls||[]).filter(x=>x.path&&x.signedUrl).map(x=>[x.path,x.signedUrl]));
   items=[];trash=[];
-  list.forEach((r,i)=>{
+  PATHS={};
+  list.forEach(r=>{
     const it={id:r.id,t:r.title||'Untitled',d:r.taken_on||r.created_at.slice(0,10),k:r.kind==='video'?'v':'p',
-      uploadedOn:localDateKey(r.created_at),a:(rows.find(x=>x.id===r.album_id)||{}).name||'',u:r.uploader,fav:r.favorite,src:urls&&urls[i]&&urls[i].signedUrl,path:r.path};
-    PATHS[r.id]=r.path;
+      uploadedOn:localDateKey(r.created_at),a:(rows.find(x=>x.id===r.album_id)||{}).name||'',u:r.uploader,fav:r.favorite,
+      src:r.path?urlsByPath.get(r.path):undefined,path:r.path,driveId:isDriveId(r.drive_id)?r.drive_id:''};
+    if(r.path)PATHS[r.id]=r.path;
     if(r.deleted_at){it.del=Date.parse(r.deleted_at);trash.push(it)}else items.push(it)})}
 
 /* big files go up in 6 MB pieces and resume if the connection drops */
@@ -57,6 +65,10 @@ async function uploadFile(path,file,onp){
 /* save one item (new upload, or a change like favorite / album / deleted) */
 async function persist(it){
   const row={title:it.t,favorite:!!it.fav,album_id:albumId(it.a),deleted_at:it.del?new Date(it.del).toISOString():null};
+  if(it.driveId&&it.newDrive){
+    const {error}=await sb.from('media').insert(driveMediaRow(it));
+    if(error)throw error;
+    it.newDrive=false;return}
   if(it.blob&&!PATHS[it.id]){
     const path=it.u+'/'+it.id+'-'+(it.blob.name||'file').replace(/[^\w.-]/g,'_');
     let last=-1;
@@ -65,8 +77,20 @@ async function persist(it){
     if(error){await sb.storage.from('media').remove([path]);throw error}
     PATHS[it.id]=path;it.path=path;delete it.blob;return}
   const {error}=await sb.from('media').update(row).eq('id',it.id);if(error)throw error}
+function driveMediaRow(it){
+  return{id:it.id,path:null,drive_id:it.driveId,kind:it.k==='v'?'video':'photo',uploader:it.u,taken_on:it.d,
+    title:it.t,favorite:!!it.fav,album_id:albumId(it.a),deleted_at:it.del?new Date(it.del).toISOString():null}}
+async function persistDriveBatch(list){
+  const saved=[];
+  for(let i=0;i<list.length;i+=100){
+    const batch=list.slice(i,i+100),{error}=await sb.from('media').insert(batch.map(driveMediaRow));
+    if(error){
+      const failure=new Error('Could not save the full folder import. Saved '+saved.length+' of '+list.length+' items: '+error.message);
+      failure.savedItems=saved;throw failure}
+    batch.forEach(it=>{it.newDrive=false});saved.push(...batch)}
+  return saved}
 async function dbDel(id){
-  const p=PATHS[id];if(p)await sb.storage.from('media').remove([p]);
+  const p=PATHS[id];if(p){const {error:storageError}=await sb.storage.from('media').remove([p]);if(storageError)throw storageError}
   const {error}=await sb.from('media').delete().eq('id',id);if(error)throw error;delete PATHS[id]}
 async function createAlbumDB(name){
   const {data,error}=await sb.from('albums').insert({name,created_by:userKey}).select().single();
@@ -74,6 +98,12 @@ async function createAlbumDB(name){
 async function renameAlbumDB(old,nw){
   const id=albumId(old);const {error}=await sb.from('albums').update({name:nw}).eq('id',id);
   if(error)throw new Error(dupMsg(error));ALBUMROWS.find(a=>a.id===id).name=nw}
+async function deleteAlbumDB(name){
+  const id=albumId(name);if(!id)throw new Error('Album not found.');
+  const {error}=await sb.from('albums').delete().eq('id',id);
+  if(error)throw error;
+  const index=ALBUMROWS.findIndex(a=>a.id===id);if(index!==-1)ALBUMROWS.splice(index,1);
+  const nameIndex=ALBUMS.indexOf(name);if(nameIndex!==-1)ALBUMS.splice(nameIndex,1)}
 async function setAlbumCoverDB(name,mediaId){
   const row=ALBUMROWS.find(a=>a.name===name);
   if(!row)throw new Error('Album not found.');
